@@ -1,0 +1,136 @@
+name: Release
+
+# Called by each app's own workflow: builds its images and publishes <app>-release, which Flux
+# deploys. It lives here because public repositories can't call a private repository's workflow.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app's name, as in apps/<app> and clusters/production/apps-<app>.yaml.
+        type: string
+        required: true
+      images:
+        description: >-
+          YAML list of the app's images. Each has `name` (pushed as ghcr.io/<owner>/<name>) and
+          optionally `context` (default "."), `file`, `target` and `build-args`.
+        type: string
+        required: true
+      runner:
+        description: Runner label for the builds.
+        type: string
+        default: ubuntu-latest
+
+permissions: {}
+
+jobs:
+  images:
+    name: Read the image list
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.parse.outputs.list }}
+    steps:
+      - id: parse
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          list=$(yq -o=json -I=0 '[.[] | .context = (.context // ".")]' <<<"$IMAGES")
+          if [ "$(jq 'length' <<<"$list")" -eq 0 ] || jq -e 'any(.[]; (.name // "") == "")' <<<"$list" >/dev/null; then
+            echo "::error::images must be a non-empty list, and every entry needs a name"
+            exit 1
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.image.name }}
+    needs: images
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: ${{ fromJSON(needs.images.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Fixed timestamps and no attestations: an image whose inputs didn't change keeps its
+      # digest, so its pods aren't restarted.
+      - uses: docker/build-push-action@v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: "0"
+        with:
+          context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.file }}
+          target: ${{ matrix.image.target }}
+          build-args: ${{ matrix.image.build-args }}
+          tags: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}:${{ github.sha }}
+          outputs: type=image,push=true,rewrite-timestamp=true
+          provenance: false
+          sbom: false
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}:buildcache,mode=max
+
+  publish:
+    name: Publish ${{ inputs.app }}-release
+    needs: [images, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+      APP: ${{ inputs.app }}
+      IMAGES: ${{ needs.images.outputs.list }}
+    steps:
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: fluxcd/flux2/action@v2.10.2
+
+      # One ConfigMap of image references, which the app's Flux Kustomization substitutes into
+      # its manifests: flock-api becomes ${FLOCK_API_IMAGE}.
+      - name: Write the release
+        run: |
+          mkdir release
+          yq -n '.apiVersion = "v1" | .kind = "ConfigMap"
+            | .metadata.name = strenv(APP) + "-release"
+            | .metadata.labels."reconcile.fluxcd.io/watch" = "Enabled"
+            | .data.RELEASE_COMMIT = strenv(GITHUB_SHA)' > release/release.yaml
+          for name in $(jq -r '.[].name' <<<"$IMAGES"); do
+            digest=$(docker buildx imagetools inspect "$REGISTRY/$name:$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)
+            key="$(tr 'a-z-' 'A-Z_' <<<"$name")_IMAGE" ref="$REGISTRY/$name@$digest" \
+              yq -i '.data[strenv(key)] = strenv(ref)' release/release.yaml
+          done
+          cat release/release.yaml
+
+      - name: Push the release
+        run: |
+          flux push artifact "oci://$REGISTRY/$APP-release:$GITHUB_SHA" --path=release \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA"
+
+      # Only the branch's newest commit moves `main`, so a slow older run never deploys over a
+      # newer one. The images' main tags move first, for anything that still pulls by tag.
+      - name: Move main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "$GITHUB_REF_NAME is now at $head, so main stays where it is."
+            exit 0
+          fi
+          for name in $(jq -r '.[].name' <<<"$IMAGES"); do
+            docker buildx imagetools create -t "$REGISTRY/$name:main" "$REGISTRY/$name:$GITHUB_SHA"
+          done
+          flux tag artifact "oci://$REGISTRY/$APP-release:$GITHUB_SHA" --tag main
